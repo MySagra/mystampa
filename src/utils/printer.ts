@@ -746,12 +746,9 @@ export function buildDiscountVouchers(
   // Text in double size when it fits on one line, normal size otherwise
   const big = (text: string) =>
     (text.length * 2 <= RECEIPT_W ? size(0x11) : TXT_NORMAL) + BOLD_ON + text + BOLD_OFF + TXT_NORMAL;
-  const lr = (left: string, right: string) =>
-    left + " ".repeat(Math.max(1, RECEIPT_W - left.length - right.length)) + right;
 
   const sagraName = trimStr(getSettings()?.sagra?.name);
   const campaignName = trimStr(campaign.name);
-  const description = trimStr(campaign.description);
   const value = formatDiscountValue(campaign.type, campaign.value);
   const validity = formatValidity(campaign.validFrom, campaign.validTo);
 
@@ -764,15 +761,12 @@ export function buildDiscountVouchers(
   if (campaignName) {
     for (const l of wrapText(campaignName, RECEIPT_W)) header += `${BOLD_ON}${l}${BOLD_OFF}\n`;
   }
-  if (description) {
-    for (const l of wrapText(description, RECEIPT_W)) header += `${l}\n`;
-  }
 
   let footer = "";
   if (validity) {
     for (const l of wrapText(validity, RECEIPT_W)) footer += `${l}\n`;
   }
-  footer += lr("Valido per un solo ordine", "mysagra.com") + "\n";
+  footer += "mysagra.com\n";
   footer += ALIGN_LEFT + DEFAULT_SPACING;
 
   const parts: (string | Buffer)[] = [];
