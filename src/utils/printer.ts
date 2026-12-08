@@ -159,6 +159,39 @@ function formatMoney(n: number, position: 'prefix' | 'suffix'): string {
   return position === 'suffix' ? `${amount}${sep}${symbol}` : `${symbol}${sep}${amount}`;
 }
 
+const MYSAGRA_LOGO_PATH = path.join(process.cwd(), 'resources', 'mysagralogo.png');
+
+/**
+ * Logo printed at the top of receipts and vouchers: the one configured on the
+ * backend (sagra.receiptLogo) or, when the sagra has none or it can't be
+ * downloaded, the bundled MySagra logo. Null when neither is available.
+ */
+async function getHeaderLogo(): Promise<Buffer | null> {
+  const logoBuf = await getReceiptLogo();
+  if (logoBuf && logoBuf.length > 0) return logoBuf;
+  if (!fs.existsSync(MYSAGRA_LOGO_PATH)) return null;
+  const fallback = await loadImageAsEscPos(MYSAGRA_LOGO_PATH, {
+    paperWidth: 576, // 80mm paper requires 576 dots width for centering
+    exactWidth: 210,
+  });
+  return fallback.length > 0 ? fallback : null;
+}
+
+/** Footer with the MySagra logo + "mysagra.com", bundled with the service. */
+async function getFooterLogo(): Promise<Buffer | null> {
+  if (!fs.existsSync(MYSAGRA_LOGO_PATH)) return null;
+  const buf = await loadImageAsEscPos(MYSAGRA_LOGO_PATH, {
+    paperWidth: 576, // 80mm paper requires 576 dots width for centering
+    exactHeight: 48, // raddoppiata l'altezza per renderlo più grande
+    inlineText: "mysagra.com"
+  });
+  if (buf.length === 0) {
+    log.warn('Footer image returned empty buffer, skipping', { path: MYSAGRA_LOGO_PATH });
+    return null;
+  }
+  return buf;
+}
+
 /**
  * Word wraps a string to a specific maximum width.
  * Returns an array of strings, each at most `maxWidth` characters.
@@ -490,40 +523,16 @@ export async function buildCashReceipt(
   out.push(lr("TOTALE", moneyCol(totalAfterDiscount)));
   out.push(line("="));
 
-  // Receipt logo configured on the backend (sagra.receiptLogo); when the sagra
-  // has none (or it can't be downloaded) the bundled MySagra logo is used.
-  let logoBuf = await getReceiptLogo();
-  if (!logoBuf) {
-    const defaultLogoPath = path.join(process.cwd(), 'resources', 'mysagralogo.png');
-    if (fs.existsSync(defaultLogoPath)) {
-      logoBuf = await loadImageAsEscPos(defaultLogoPath, {
-        paperWidth: 576, // 80mm paper requires 576 dots width for centering
-        exactWidth: 210,
-      });
-    }
-  }
-  if (logoBuf && logoBuf.length > 0) parts.push(logoBuf);
+  const logoBuf = await getHeaderLogo();
+  if (logoBuf) parts.push(logoBuf);
 
   // Push the main text with padding above to separate from the logo
   // And an extra \n at the end to add a blank line before the footer
   parts.push("\n\n\n" + out.join("\n") + "\n\n");
 
   // FOOTER (mysagra logo + mysagra.com), bundled with the service
-  const mysagraPath = path.join(process.cwd(), 'resources', 'mysagralogo.png');
-
-  let mysagraFooterBuf: Buffer | null = null;
-  if (fs.existsSync(mysagraPath)) {
-    mysagraFooterBuf = await loadImageAsEscPos(mysagraPath, {
-      paperWidth: 576, // 80mm paper requires 576 dots width for centering
-      exactHeight: 48, // raddoppiata l'altezza per renderlo più grande
-      inlineText: "mysagra.com"
-    });
-    if (mysagraFooterBuf.length > 0) {
-      parts.push(mysagraFooterBuf);
-    } else {
-      log.warn('Footer image returned empty buffer, skipping', { path: mysagraPath });
-    }
-  }
+  const mysagraFooterBuf = await getFooterLogo();
+  if (mysagraFooterBuf) parts.push(mysagraFooterBuf);
 
   // spazio sotto (restored to original behavior which was basically 0 because of trimEnd)
   parts.push(repeat("\n", 12).trimEnd());
@@ -645,24 +654,10 @@ export async function buildCashReceipt(
 
 
 /**
- * Send a string of data to a network printer over TCP. The IP and
- * port are sanitized to remove whitespace and invalid values. The
- * returned promise resolves when the data has been written and
- * the socket closed, and rejects on any connection error.
+ * Bytes sent to the printer for one job: CP858 code page selection, the
+ * parts (strings encoded in CP858, buffers as they are) and a final feed + cut.
  */
-export async function sendToPrinter(
-  ip: string,
-  port: number,
-  data: (string | Buffer)[] | string | Buffer
-): Promise<void> {
-
-  const ipClean = trimStr(ip);
-  const portClean = Number(port);
-
-  if (!ipClean || !Number.isFinite(portClean) || portClean <= 0) {
-    throw new Error(`Invalid printer address ip="${ip}" port="${port}"`);
-  }
-
+export function encodePrintJob(data: (string | Buffer)[] | string | Buffer): Buffer {
   const ESC = "\x1B";
 
   // Selezione codepage EURO (CP858)
@@ -683,7 +678,133 @@ export async function sendToPrinter(
   }
 
   buffers.push(FEED_AND_CUT);
-  const payload = Buffer.concat(buffers);
+  return Buffer.concat(buffers);
+}
+
+/** Campaign of the `print-discount-codes` event, as sent by the backend. */
+export interface DiscountCampaignToPrint {
+  id: string;
+  name: string;
+  description?: string | null;
+  type: 'FIXED' | 'PERCENT' | string;
+  value: string | number;
+  validFrom?: string | null;
+  validTo?: string | null;
+  active?: boolean;
+  codes?: { code: string; orderId?: string | null }[];
+}
+
+/** Discount as printed on the voucher: "-20%" or "-5,00€". */
+function formatDiscountValue(type: string, value: string | number): string {
+  const n = toNumber(value);
+  if (String(type).toUpperCase() === 'PERCENT') {
+    // 20 → "20", 12.5 → "12,5"
+    return `-${String(Math.round(n * 100) / 100).replace('.', ',')}%`;
+  }
+  return `-${formatMoney(n, 'suffix')}`;
+}
+
+/** Validity period of the campaign, or null when it has no bounds. */
+function formatValidity(validFrom?: string | null, validTo?: string | null): string | null {
+  const from = trimStr(validFrom) ? formatLocalDate(validFrom as string) : '';
+  const to = trimStr(validTo) ? formatLocalDate(validTo as string) : '';
+  if (from && to) return `Valido dal ${from} al ${to}`;
+  if (to) return `Valido fino al ${to}`;
+  if (from) return `Valido dal ${from}`;
+  return null;
+}
+
+/**
+ * Build the print job for a batch of discount vouchers, one ticket per code.
+ *
+ * Vouchers are printed by the hundreds, so the layout is kept as short as
+ * possible: text only (no logo rasters), tighter line spacing, discount and
+ * code on one line each. Between vouchers GS V 66 0 feeds the paper just
+ * enough to bring the last line to the cutter and cuts there, instead of a
+ * fixed feed; sendToPrinter adds the cut after the last voucher of the job.
+ */
+export function buildDiscountVouchers(
+  campaign: DiscountCampaignToPrint,
+  codes: string[]
+): (string | Buffer)[] {
+  const RECEIPT_W = 48; // Font A su 80mm usa 48 caratteri
+
+  const GS = "\x1D";
+  const ESC = "\x1B";
+  const size = (n: number) => GS + "!" + String.fromCharCode(n);
+  const TXT_NORMAL = size(0x00);
+  const BOLD_ON = ESC + "E" + "\x01";
+  const BOLD_OFF = ESC + "E" + "\x00";
+  const ALIGN_LEFT = ESC + "a" + "\x00";
+  const ALIGN_CENTER = ESC + "a" + "\x01";
+  // Line spacing in dots: 28 instead of the default 30, Font A is 24 dots high
+  const TIGHT_SPACING = ESC + "3" + String.fromCharCode(28);
+  const DEFAULT_SPACING = ESC + "2";
+  // Feed to the cutting position (+0) and partial cut
+  const CUT_HERE = Buffer.from([0x1d, 0x56, 0x42, 0x00]);
+
+  // Text in double size when it fits on one line, normal size otherwise
+  const big = (text: string) =>
+    (text.length * 2 <= RECEIPT_W ? size(0x11) : TXT_NORMAL) + BOLD_ON + text + BOLD_OFF + TXT_NORMAL;
+  const lr = (left: string, right: string) =>
+    left + " ".repeat(Math.max(1, RECEIPT_W - left.length - right.length)) + right;
+
+  const sagraName = trimStr(getSettings()?.sagra?.name);
+  const campaignName = trimStr(campaign.name);
+  const description = trimStr(campaign.description);
+  const value = formatDiscountValue(campaign.type, campaign.value);
+  const validity = formatValidity(campaign.validFrom, campaign.validTo);
+
+  // Everything but the code is the same on every voucher of the campaign
+  let header = TIGHT_SPACING + ALIGN_CENTER;
+  if (sagraName) {
+    for (const l of wrapText(sagraName.toUpperCase(), RECEIPT_W)) header += `${BOLD_ON}${l}${BOLD_OFF}\n`;
+  }
+  header += big(`BUONO SCONTO ${value}`) + "\n";
+  if (campaignName) {
+    for (const l of wrapText(campaignName, RECEIPT_W)) header += `${BOLD_ON}${l}${BOLD_OFF}\n`;
+  }
+  if (description) {
+    for (const l of wrapText(description, RECEIPT_W)) header += `${l}\n`;
+  }
+
+  let footer = "";
+  if (validity) {
+    for (const l of wrapText(validity, RECEIPT_W)) footer += `${l}\n`;
+  }
+  footer += lr("Valido per un solo ordine", "mysagra.com") + "\n";
+  footer += ALIGN_LEFT + DEFAULT_SPACING;
+
+  const parts: (string | Buffer)[] = [];
+  codes.forEach((rawCode, i) => {
+    const code = trimStr(rawCode).toUpperCase();
+    if (i > 0) parts.push(CUT_HERE);
+    parts.push(header + big(`CODICE: ${code}`) + "\n" + footer);
+  });
+
+  return parts;
+}
+
+/**
+ * Send a string of data to a network printer over TCP. The IP and
+ * port are sanitized to remove whitespace and invalid values. The
+ * returned promise resolves when the data has been written and
+ * the socket closed, and rejects on any connection error.
+ */
+export async function sendToPrinter(
+  ip: string,
+  port: number,
+  data: (string | Buffer)[] | string | Buffer
+): Promise<void> {
+
+  const ipClean = trimStr(ip);
+  const portClean = Number(port);
+
+  if (!ipClean || !Number.isFinite(portClean) || portClean <= 0) {
+    throw new Error(`Invalid printer address ip="${ip}" port="${port}"`);
+  }
+
+  const payload = encodePrintJob(data);
 
   return new Promise((resolve, reject) => {
     const client = new net.Socket();

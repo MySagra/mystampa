@@ -17,6 +17,7 @@ import fs from 'fs';
 import { Printer } from './models';
 import { handlePrintOrder, handleOrderCancelled, handleOpenDrawer, handleOpenDrawerByCashRegister } from './routes/print';
 import { handleGeneralClosure } from './routes/closure';
+import { handlePrintDiscountCodes } from './routes/vouchers';
 import { resolveEffectiveIp, resolveIpFromMac } from './utils/arp';
 import { patchPrinterIp, patchPrinterStatus } from './utils/api';
 import { fetchAndCacheCashRegisters } from './utils/cashRegistersCache';
@@ -57,6 +58,8 @@ function summarizeSSEEvent(payload: any): Record<string, unknown> {
     cashRegisterId: order?.cashRegisterId ?? payload?.cashRegister,
     printerId: payload?.printerId,
     printers: payload?.printers,
+    campaignId: payload?.campaign?.id,
+    codeCount: Array.isArray(payload?.campaign?.codes) ? payload.campaign.codes.length : undefined,
     itemCount: Array.isArray(order?.orderItems) ? order.orderItems.length : undefined,
   };
 }
@@ -107,6 +110,13 @@ async function dispatchSSEEvent(eventType: string, eventData: string): Promise<v
         sseLog.info('General closure handled', { eventType, cashRegisterId: payload.cashRegister });
       } else {
         sseLog.error('General closure failed', { eventType, cashRegisterId: payload.cashRegister, error: result.error });
+      }
+    } else if (eventType === 'print-discount-codes') {
+      const result = await handlePrintDiscountCodes(payload, printers);
+      if (result.ok) {
+        sseLog.info('Discount vouchers printed', { eventType, campaignId: payload.campaign?.id, printerId: payload.printerId, printed: result.printed, skippedRedeemed: result.skippedRedeemed });
+      } else {
+        sseLog.error('Discount vouchers print failed', { eventType, campaignId: payload.campaign?.id, printerId: payload.printerId, error: result.error });
       }
     } else if (eventType === 'settings-update') {
       applySettings(payload);
