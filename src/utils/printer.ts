@@ -24,11 +24,15 @@ import path from 'path';
 import iconv from 'iconv-lite';
 import { IncomingOrder } from '../models';
 import { loadImageAsEscPos } from './image';
+import { getReceiptLogo, getSettings } from './settingsCache';
 import { createLogger } from './logger';
 
 const log = createLogger('printer');
 
-const SHOW_NUMBERS = process.env.SHOW_NUMBERS === 'true';
+/** settings.tickets.showNumbers from the backend: true prints the ticket number, false the order code. */
+function showNumbers(): boolean {
+  return getSettings()?.settings?.tickets?.showNumbers === true;
+}
 
 /**
  * Types representing individual lines that will appear on receipts.
@@ -110,10 +114,82 @@ function toNumber(v: any): number {
 }
 
 /**
- * Format a number into a euro currency string with two decimals.
+ * Currency from the backend settings (settings.general.currency, ISO 4217).
+ * Defaults to EUR until the settings are loaded.
  */
-function eur(n: number): string {
-  return `€${n.toFixed(2)}`;
+function currencyCode(): string {
+  const c = String(getSettings()?.settings?.general?.currency ?? '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(c) ? c : 'EUR';
+}
+
+/**
+ * Currencies selectable in the admin panel, with the same symbols it shows
+ * (all printable in CP858). Currencies without a symbol are printed by code.
+ */
+const CURRENCIES: Record<string, { symbol: string; decimals: number }> = {
+  EUR: { symbol: '€', decimals: 2 },
+  CHF: { symbol: 'CHF', decimals: 2 },
+  GBP: { symbol: '£', decimals: 2 },
+  USD: { symbol: 'USD', decimals: 2 },
+  CAD: { symbol: 'CA$', decimals: 2 },
+  AUD: { symbol: 'A$', decimals: 2 },
+  SEK: { symbol: 'SEK', decimals: 2 },
+  NOK: { symbol: 'NOK', decimals: 2 },
+  DKK: { symbol: 'DKK', decimals: 2 },
+  PLN: { symbol: 'PLN', decimals: 2 },
+  CZK: { symbol: 'CZK', decimals: 2 },
+  HUF: { symbol: 'HUF', decimals: 0 },
+  RON: { symbol: 'RON', decimals: 2 },
+  BGN: { symbol: 'BGN', decimals: 2 },
+};
+
+function currencyInfo(code: string): { symbol: string; decimals: number } {
+  return CURRENCIES[code] ?? { symbol: code, decimals: 2 };
+}
+
+/**
+ * Format an amount in the configured currency with a decimal comma.
+ * `suffix`: 12,34€ / 12,34 CA$ / 12,34 CHF (receipt columns); `prefix`: €12,34 / CHF 12,34.
+ */
+function formatMoney(n: number, position: 'prefix' | 'suffix'): string {
+  const { symbol, decimals } = currencyInfo(currencyCode());
+  const v = Number.isFinite(n) ? n : 0;
+  const amount = v.toFixed(decimals).replace('.', ',');
+  const sep = symbol.length > 1 ? ' ' : '';
+  return position === 'suffix' ? `${amount}${sep}${symbol}` : `${symbol}${sep}${amount}`;
+}
+
+const MYSAGRA_LOGO_PATH = path.join(process.cwd(), 'resources', 'mysagralogo.png');
+
+/**
+ * Logo printed at the top of receipts and vouchers: the one configured on the
+ * backend (sagra.receiptLogo) or, when the sagra has none or it can't be
+ * downloaded, the bundled MySagra logo. Null when neither is available.
+ */
+async function getHeaderLogo(): Promise<Buffer | null> {
+  const logoBuf = await getReceiptLogo();
+  if (logoBuf && logoBuf.length > 0) return logoBuf;
+  if (!fs.existsSync(MYSAGRA_LOGO_PATH)) return null;
+  const fallback = await loadImageAsEscPos(MYSAGRA_LOGO_PATH, {
+    paperWidth: 576, // 80mm paper requires 576 dots width for centering
+    exactWidth: 210,
+  });
+  return fallback.length > 0 ? fallback : null;
+}
+
+/** Footer with the MySagra logo + "mysagra.com", bundled with the service. */
+async function getFooterLogo(): Promise<Buffer | null> {
+  if (!fs.existsSync(MYSAGRA_LOGO_PATH)) return null;
+  const buf = await loadImageAsEscPos(MYSAGRA_LOGO_PATH, {
+    paperWidth: 576, // 80mm paper requires 576 dots width for centering
+    exactHeight: 48, // raddoppiata l'altezza per renderlo più grande
+    inlineText: "mysagra.com"
+  });
+  if (buf.length === 0) {
+    log.warn('Footer image returned empty buffer, skipping', { path: MYSAGRA_LOGO_PATH });
+    return null;
+  }
+  return buf;
 }
 
 /**
@@ -196,7 +272,7 @@ export function buildKitchenReceipt(
   out.push("");
 
   let topInfo = `PROGR: ${progress}`;
-  if (SHOW_NUMBERS) {
+  if (showNumbers()) {
     if (order.ticketNumber != null) topInfo = `N°: ${order.ticketNumber} - ${topInfo}`;
   } else {
     if (codeStr(order.displayCode)) topInfo = `COD: ${codeStr(order.displayCode)} - ${topInfo}`;
@@ -246,7 +322,7 @@ export function buildKitchenReceipt(
     }
   }
 
-  if (SHOW_NUMBERS) {
+  if (showNumbers()) {
     if (order.ticketNumber != null)
       out.push(TXT_BIG + BOLD_ON + `N° ORDINE: ${order.ticketNumber}` + BOLD_OFF + TXT_NORMAL);
     if (codeStr(order.displayCode))
@@ -334,12 +410,8 @@ export async function buildCashReceipt(
     return padRight(leftCut, Math.max(0, leftW)) + repeat(" ", space) + right;
   };
 
-  // Formato valuta: 12,34€ (compatta, buona per colonna)
-  const eurCol = (n: number) => {
-    const v = Number.isFinite(n) ? n : 0;
-    const s = v.toFixed(2).replace(".", ",");
-    return `${s}€`;
-  };
+  // Formato valuta: 12,34€ (compatta, buona per colonna), valuta dalle settings
+  const moneyCol = (n: number) => formatMoney(n, 'suffix');
 
   // =========================
   // HEADER
@@ -351,7 +423,7 @@ export async function buildCashReceipt(
   const BOLD_ON = ESC + "E" + "\x01";
   const BOLD_OFF = ESC + "E" + "\x00";
   
-  if (SHOW_NUMBERS) {
+  if (showNumbers()) {
     if (order.ticketNumber != null)
       out.push(TXT_BIG + BOLD_ON + `N° ORDINE: ${order.ticketNumber}` + BOLD_OFF + TXT_NORMAL);
     if (codeStr(order.displayCode))
@@ -403,7 +475,7 @@ export async function buildCashReceipt(
     // Riga principale con totale riga
     // Wrappiamo il testo di sinistra in modo da evitare che sovrascriva spazi 
     // Risolviamo il prezzo a destra sempre sulla prima riga
-    const priceStr = eurCol(rowTotal);
+    const priceStr = moneyCol(rowTotal);
     const availableWidthForName = RECEIPT_W - priceStr.length - 1; // 1 per lo spazio minimo
 
     const namePrefix = `${qty}x `;
@@ -428,7 +500,7 @@ export async function buildCashReceipt(
     }
 
     if (rowExtra > 0) {
-      out.push(lr(`${indent}EXTRA`, eurCol(rowExtra)));
+      out.push(lr(`${indent}EXTRA`, moneyCol(rowExtra)));
     }
 
     out.push("");
@@ -443,59 +515,24 @@ export async function buildCashReceipt(
   const totalBase = subtotalCalc + surchargeSum;
   const totalAfterDiscount = Math.max(0, totalBase - discount);
 
-  out.push(lr("SUBTOTALE", eurCol(subtotalCalc)));
-  if (surchargeSum > 0) out.push(lr("EXTRA TOTALI", eurCol(surchargeSum)));
-  if (discount > 0) out.push(lr("SCONTO", `-${eurCol(discount)}`));
+  out.push(lr("SUBTOTALE", moneyCol(subtotalCalc)));
+  if (surchargeSum > 0) out.push(lr("EXTRA TOTALI", moneyCol(surchargeSum)));
+  if (discount > 0) out.push(lr("SCONTO", `-${moneyCol(discount)}`));
 
   out.push(line("="));
-  out.push(lr("TOTALE", eurCol(totalAfterDiscount)));
+  out.push(lr("TOTALE", moneyCol(totalAfterDiscount)));
   out.push(line("="));
 
-  // Check for logo
-  const possibleLogos = ['logo.png', 'logo.jpg', 'logo.jpeg'];
-  for (const lo of possibleLogos) {
-    let logoPath = path.join(process.cwd(), 'assets', lo);
-    if (!fs.existsSync(logoPath)) {
-      logoPath = path.join(process.cwd(), 'default-assets', lo);
-    }
-
-    if (fs.existsSync(logoPath)) {
-      const logoBuf = await loadImageAsEscPos(logoPath, {
-        paperWidth: 576, // 80mm paper requires 576 dots width for centering
-        exactWidth: 210 // 30% smaller than 300
-      });
-      if (logoBuf.length > 0) {
-        parts.push(logoBuf);
-      } else {
-        log.warn('Logo returned empty buffer, skipping', { path: logoPath });
-      }
-      break;
-    }
-  }
+  const logoBuf = await getHeaderLogo();
+  if (logoBuf) parts.push(logoBuf);
 
   // Push the main text with padding above to separate from the logo
   // And an extra \n at the end to add a blank line before the footer
   parts.push("\n\n\n" + out.join("\n") + "\n\n");
 
-  // FOOTER (mysagra logo + mysagra.com)
-  let mysagraPath = path.join(process.cwd(), 'assets', 'mysagralogo.png');
-  if (!fs.existsSync(mysagraPath)) {
-    mysagraPath = path.join(process.cwd(), 'default-assets', 'mysagralogo.png');
-  }
-
-  let mysagraFooterBuf: Buffer | null = null;
-  if (fs.existsSync(mysagraPath)) {
-    mysagraFooterBuf = await loadImageAsEscPos(mysagraPath, {
-      paperWidth: 576, // 80mm paper requires 576 dots width for centering
-      exactHeight: 48, // raddoppiata l'altezza per renderlo più grande
-      inlineText: "mysagra.com"
-    });
-    if (mysagraFooterBuf.length > 0) {
-      parts.push(mysagraFooterBuf);
-    } else {
-      log.warn('Footer image returned empty buffer, skipping', { path: mysagraPath });
-    }
-  }
+  // FOOTER (mysagra logo + mysagra.com), bundled with the service
+  const mysagraFooterBuf = await getFooterLogo();
+  if (mysagraFooterBuf) parts.push(mysagraFooterBuf);
 
   // spazio sotto (restored to original behavior which was basically 0 because of trimEnd)
   parts.push(repeat("\n", 12).trimEnd());
@@ -519,7 +556,7 @@ export async function buildCashReceipt(
 
       let ticketStr = `\n\n${TXT_BIG}${qty}x ${name}${TXT_NORMAL}\n`;
 
-      // Note presenti solo se abilitate nelle impostazioni (filtrate a monte)
+      // Note della riga, stampate sempre
       if (trimStr(ticket.notes)) {
         for (const wrapNote of wrapText(`NOTE: ${trimStr(ticket.notes)}`, RECEIPT_W, "      ")) {
           ticketStr += `${TXT_MEDIUM}${wrapNote}${TXT_NORMAL}\n`;
@@ -527,7 +564,7 @@ export async function buildCashReceipt(
       }
 
       let subTitle = "";
-      if (SHOW_NUMBERS) {
+      if (showNumbers()) {
         if (order.ticketNumber != null) subTitle += `N°: ${order.ticketNumber}`;
         if (codeStr(order.displayCode)) {
           if (subTitle) subTitle += ` - `;
@@ -570,8 +607,8 @@ export async function buildCashReceipt(
     for (const station of stationTickets) {
       parts.push(FEED_AND_CUT2);
 
-      // Identificatore ordine grande (numero o codice in base a SHOW_NUMBERS)
-      const orderIdLabel = SHOW_NUMBERS
+      // Identificatore ordine grande (numero o codice in base a tickets.showNumbers)
+      const orderIdLabel = showNumbers()
         ? (order.ticketNumber != null ? `N° ${order.ticketNumber}` : codeStr(order.displayCode))
         : (codeStr(order.displayCode) || (order.ticketNumber != null ? `N° ${order.ticketNumber}` : ''));
 
@@ -583,7 +620,7 @@ export async function buildCashReceipt(
 
       // Riga secondaria: info complementare + cliente
       let subTitle = "";
-      if (SHOW_NUMBERS) {
+      if (showNumbers()) {
         if (codeStr(order.displayCode)) subTitle += `COD: ${wideCode(order.displayCode)}`;
       } else {
         if (order.ticketNumber != null) subTitle += `N°: ${order.ticketNumber}`;
@@ -617,24 +654,10 @@ export async function buildCashReceipt(
 
 
 /**
- * Send a string of data to a network printer over TCP. The IP and
- * port are sanitized to remove whitespace and invalid values. The
- * returned promise resolves when the data has been written and
- * the socket closed, and rejects on any connection error.
+ * Bytes sent to the printer for one job: CP858 code page selection, the
+ * parts (strings encoded in CP858, buffers as they are) and a final feed + cut.
  */
-export async function sendToPrinter(
-  ip: string,
-  port: number,
-  data: (string | Buffer)[] | string | Buffer
-): Promise<void> {
-
-  const ipClean = trimStr(ip);
-  const portClean = Number(port);
-
-  if (!ipClean || !Number.isFinite(portClean) || portClean <= 0) {
-    throw new Error(`Invalid printer address ip="${ip}" port="${port}"`);
-  }
-
+export function encodePrintJob(data: (string | Buffer)[] | string | Buffer): Buffer {
   const ESC = "\x1B";
 
   // Selezione codepage EURO (CP858)
@@ -655,7 +678,127 @@ export async function sendToPrinter(
   }
 
   buffers.push(FEED_AND_CUT);
-  const payload = Buffer.concat(buffers);
+  return Buffer.concat(buffers);
+}
+
+/** Campaign of the `print-discount-codes` event, as sent by the backend. */
+export interface DiscountCampaignToPrint {
+  id: string;
+  name: string;
+  description?: string | null;
+  type: 'FIXED' | 'PERCENT' | string;
+  value: string | number;
+  validFrom?: string | null;
+  validTo?: string | null;
+  active?: boolean;
+  codes?: { code: string; orderId?: string | null }[];
+}
+
+/** Discount as printed on the voucher: "-20%" or "-5,00€". */
+function formatDiscountValue(type: string, value: string | number): string {
+  const n = toNumber(value);
+  if (String(type).toUpperCase() === 'PERCENT') {
+    // 20 → "20", 12.5 → "12,5"
+    return `-${String(Math.round(n * 100) / 100).replace('.', ',')}%`;
+  }
+  return `-${formatMoney(n, 'suffix')}`;
+}
+
+/** Validity period of the campaign, or null when it has no bounds. */
+function formatValidity(validFrom?: string | null, validTo?: string | null): string | null {
+  const from = trimStr(validFrom) ? formatLocalDate(validFrom as string) : '';
+  const to = trimStr(validTo) ? formatLocalDate(validTo as string) : '';
+  if (from && to) return `Valido dal ${from} al ${to}`;
+  if (to) return `Valido fino al ${to}`;
+  if (from) return `Valido dal ${from}`;
+  return null;
+}
+
+/**
+ * Build the print job for a batch of discount vouchers, one ticket per code.
+ *
+ * Vouchers are printed by the hundreds, so the layout is kept as short as
+ * possible: text only (no logo rasters), tighter line spacing, discount and
+ * code on one line each. Between vouchers GS V 66 0 feeds the paper just
+ * enough to bring the last line to the cutter and cuts there, instead of a
+ * fixed feed; sendToPrinter adds the cut after the last voucher of the job.
+ */
+export function buildDiscountVouchers(
+  campaign: DiscountCampaignToPrint,
+  codes: string[]
+): (string | Buffer)[] {
+  const RECEIPT_W = 48; // Font A su 80mm usa 48 caratteri
+
+  const GS = "\x1D";
+  const ESC = "\x1B";
+  const size = (n: number) => GS + "!" + String.fromCharCode(n);
+  const TXT_NORMAL = size(0x00);
+  const BOLD_ON = ESC + "E" + "\x01";
+  const BOLD_OFF = ESC + "E" + "\x00";
+  const ALIGN_LEFT = ESC + "a" + "\x00";
+  const ALIGN_CENTER = ESC + "a" + "\x01";
+  // Line spacing in dots: 28 instead of the default 30, Font A is 24 dots high
+  const TIGHT_SPACING = ESC + "3" + String.fromCharCode(28);
+  const DEFAULT_SPACING = ESC + "2";
+  // Feed to the cutting position (+0) and partial cut
+  const CUT_HERE = Buffer.from([0x1d, 0x56, 0x42, 0x00]);
+
+  // Text in double size when it fits on one line, normal size otherwise
+  const big = (text: string) =>
+    (text.length * 2 <= RECEIPT_W ? size(0x11) : TXT_NORMAL) + BOLD_ON + text + BOLD_OFF + TXT_NORMAL;
+
+  const sagraName = trimStr(getSettings()?.sagra?.name);
+  const campaignName = trimStr(campaign.name);
+  const value = formatDiscountValue(campaign.type, campaign.value);
+  const validity = formatValidity(campaign.validFrom, campaign.validTo);
+
+  // Everything but the code is the same on every voucher of the campaign
+  let header = TIGHT_SPACING + ALIGN_CENTER;
+  if (sagraName) {
+    for (const l of wrapText(sagraName.toUpperCase(), RECEIPT_W)) header += `${BOLD_ON}${l}${BOLD_OFF}\n`;
+  }
+  header += big(`BUONO SCONTO ${value}`) + "\n";
+  if (campaignName) {
+    for (const l of wrapText(campaignName, RECEIPT_W)) header += `${BOLD_ON}${l}${BOLD_OFF}\n`;
+  }
+
+  let footer = "";
+  if (validity) {
+    for (const l of wrapText(validity, RECEIPT_W)) footer += `${l}\n`;
+  }
+  footer += "mysagra.com\n";
+  footer += ALIGN_LEFT + DEFAULT_SPACING;
+
+  const parts: (string | Buffer)[] = [];
+  codes.forEach((rawCode, i) => {
+    const code = trimStr(rawCode).toUpperCase();
+    if (i > 0) parts.push(CUT_HERE);
+    parts.push(header + big(`CODICE: ${code}`) + "\n" + footer);
+  });
+
+  return parts;
+}
+
+/**
+ * Send a string of data to a network printer over TCP. The IP and
+ * port are sanitized to remove whitespace and invalid values. The
+ * returned promise resolves when the data has been written and
+ * the socket closed, and rejects on any connection error.
+ */
+export async function sendToPrinter(
+  ip: string,
+  port: number,
+  data: (string | Buffer)[] | string | Buffer
+): Promise<void> {
+
+  const ipClean = trimStr(ip);
+  const portClean = Number(port);
+
+  if (!ipClean || !Number.isFinite(portClean) || portClean <= 0) {
+    throw new Error(`Invalid printer address ip="${ip}" port="${port}"`);
+  }
+
+  const payload = encodePrintJob(data);
 
   return new Promise((resolve, reject) => {
     const client = new net.Socket();
@@ -811,16 +954,16 @@ export function buildCancellationReceipt(
   const line = (ch = "-") => repeat(ch, RECEIPT_W);
   const cut = (s: string, w: number) => (s.length <= w ? s : s.slice(0, w));
 
-  const identifier = SHOW_NUMBERS
+  const identifier = showNumbers()
     ? (ticketNumber != null ? `N° ${ticketNumber}` : codeStr(displayCode))
     : codeStr(displayCode);
 
   out.push("");
   out.push(line("="));
   out.push(TXT_BIG + BOLD_ON + "ORDINE ANNULLATO: " + identifier + BOLD_OFF + TXT_NORMAL);
-  if (SHOW_NUMBERS && codeStr(displayCode)) {
+  if (showNumbers() && codeStr(displayCode)) {
     out.push(TXT_MEDIUM + cut(`CODICE: ${wideCode(displayCode, 0x01)}`, RECEIPT_W) + TXT_NORMAL);
-  } else if (!SHOW_NUMBERS && ticketNumber != null) {
+  } else if (!showNumbers() && ticketNumber != null) {
     out.push(TXT_MEDIUM + `N°: ${ticketNumber}` + TXT_NORMAL);
   }
   out.push(line("="));
@@ -867,10 +1010,8 @@ export function buildGeneralClosureReport(reportData: any): (string | Buffer)[][
   };
 
   // Report amounts arrive as strings: the backend serializes them from Decimal.
-  const eur = (value: unknown) => {
-    const n = toNumber(value);
-    const v = Number.isFinite(n) ? n : 0;
-    return `€${v.toFixed(2).replace(".", ",")}`;
+  const money = (value: unknown) => {
+    return formatMoney(toNumber(value), 'prefix');
   };
 
   const GS = "\x1D";
@@ -901,9 +1042,9 @@ export function buildGeneralClosureReport(reportData: any): (string | Buffer)[][
   mainOut.push(line("-"));
 
   mainOut.push(lr("Totale Ordini:", String(report.totalOrders || 0)));
-  mainOut.push(lr("Incasso Totale:", eur(report.totalRevenue || 0)));
-  mainOut.push(lr("Incasso Contanti:", eur(report.totalCashRevenue || 0)));
-  mainOut.push(lr("Incasso Elettronico:", eur(report.totalCardRevenue || 0)));
+  mainOut.push(lr("Incasso Totale:", money(report.totalRevenue || 0)));
+  mainOut.push(lr("Incasso Contanti:", money(report.totalCashRevenue || 0)));
+  mainOut.push(lr("Incasso Elettronico:", money(report.totalCardRevenue || 0)));
 
   // Cash Register Stats
   if (report.cashRegisterStats && report.cashRegisterStats.length > 0) {
@@ -916,9 +1057,9 @@ export function buildGeneralClosureReport(reportData: any): (string | Buffer)[][
       mainOut.push("");
       mainOut.push(BOLD_ON + cut(crStat.cashRegisterName || "Cassa", RECEIPT_W) + BOLD_OFF);
       mainOut.push(line("-"));
-      mainOut.push(lr("Totale:", eur(crStat.totalRevenue || 0)));
-      mainOut.push(lr("Contanti:", eur(crStat.totalCashRevenue || 0)));
-      mainOut.push(lr("Elettronico:", eur(crStat.totalCardRevenue || 0)));
+      mainOut.push(lr("Totale:", money(crStat.totalRevenue || 0)));
+      mainOut.push(lr("Contanti:", money(crStat.totalCashRevenue || 0)));
+      mainOut.push(lr("Elettronico:", money(crStat.totalCardRevenue || 0)));
     }
   }
 
@@ -930,7 +1071,7 @@ export function buildGeneralClosureReport(reportData: any): (string | Buffer)[][
     mainOut.push(line("="));
 
     for (const catStat of report.categoryStats) {
-      mainOut.push(lr(cut((catStat.categoryName || "Categoria").toUpperCase(), RECEIPT_W - 10), eur(catStat.revenue || 0)));
+      mainOut.push(lr(cut((catStat.categoryName || "Categoria").toUpperCase(), RECEIPT_W - 10), money(catStat.revenue || 0)));
     }
   }
 

@@ -30,6 +30,7 @@ import {
 import { resolveEffectiveIp, resolveIpFromMac } from "../utils/arp";
 import { patchPrinterIp, patchPrinterStatus } from "../utils/api";
 import { createLogger, errorMessage } from "../utils/logger";
+import { getSettings } from "../utils/settingsCache";
 
 const log = createLogger("print.safePrint");
 const printLog = createLogger("print");
@@ -44,7 +45,7 @@ const progressCounters: { [printerId: string]: number } = {};
  * Safe print helper: checks paper status before printing.
  * If paper is out or any error occurs, the job is added to the print queue.
  */
-async function safePrint(printerId: string, ip: string, port: number, data: (string | Buffer)[] | string | Buffer, mac?: string | null, printers?: Printer[]) {
+export async function safePrint(printerId: string, ip: string, port: number, data: (string | Buffer)[] | string | Buffer, mac?: string | null, printers?: Printer[]) {
   // Prefer IP; if not available resolve from MAC
   const primaryIp = resolveEffectiveIp(ip, mac);
   if (!primaryIp) {
@@ -175,19 +176,8 @@ export async function handlePrintOrder(
   // Lines for single tickets to be appended to the cash receipt
   const singleTickets: KitchenReceiptLine[] = [];
 
-  // Fetch single ticket categories config
-  const singleTicketCategoriesEnv = process.env.SINGLE_TICKET_CATEGORIES;
-  const targetCategoryIds = singleTicketCategoriesEnv
-    ? singleTicketCategoriesEnv.split(',').map(s => s.trim()).filter(s => s.length > 0)
-    : [];
-
-  const excludedFoodIdsEnv = process.env.EXCLUDED_FOOD_IDS;
-  const excludedFoodIds = excludedFoodIdsEnv
-    ? excludedFoodIdsEnv.split(',').map(s => s.trim()).filter(s => s.length > 0)
-    : [];
-
-  const stationTicketsEnabled = process.env.STATION_TICKETS_ENABLED === 'true';
-  const singleTicketNotesEnabled = process.env.SINGLE_TICKET_NOTES_ENABLED === 'true';
+  // Pickup ticket per station, from the backend settings (stations.pickupTickets)
+  const stationTicketsEnabled = getSettings()?.settings?.stations?.pickupTickets === true;
 
   // Determine which items go to kitchen printers.
   // For reprint-order events, use reprintOrderItems exclusively (even if empty = no kitchen print).
@@ -212,7 +202,6 @@ export async function handlePrintOrder(
 
   // Build cash receipt lines from orderItems (always the full order)
   for (const it of order.orderItems) {
-    const fId = it.foodId || it.food?.id;
     const foodName = it.food?.name ?? `FOOD(${it.id})`;
     const qty = it.quantity ?? 1;
     const notes = it.notes ?? null;
@@ -229,10 +218,10 @@ export async function handlePrintOrder(
 
     cashLines.push({ foodName, quantity: qty, notes, unitPrice, surcharge });
 
-    const categoryId = it.food?.category?.id;
-    if (categoryId && targetCategoryIds.includes(String(categoryId)) &&
-        !(fId && excludedFoodIds.includes(String(fId)))) {
-      singleTickets.push({ foodName, quantity: qty, notes: singleTicketNotesEnabled ? notes : null });
+    // Single ticket: flag set per food on the backend (the category toggle in
+    // the admin panel just sets it on all its foods). Notes are always printed.
+    if (it.food?.separateTicket === true) {
+      singleTickets.push({ foodName, quantity: qty, notes });
     }
   }
 
