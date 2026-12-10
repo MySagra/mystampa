@@ -3,30 +3,29 @@
  *
  * The service authenticates against an external API, fetches printers,
  * caches them in memory, and listens for SSE events to process print
- * jobs. It also serves EJS pages for login and configuration.
+ * jobs. It also serves a read-only page with the live printer status.
  */
 
 // Must be the first import: other modules read process.env at load time.
 import 'dotenv/config';
 import { createLogger } from './utils/logger';
 import express, { Request, Response } from 'express';
-import axios from 'axios';
 import axiosInstance from './utils/axiosInstance';
-import cookieParser from 'cookie-parser';
 import net from 'net';
 import path from 'path';
 import fs from 'fs';
 import { Printer } from './models';
 import { handlePrintOrder, handleOrderCancelled, handleOpenDrawer, handleOpenDrawerByCashRegister } from './routes/print';
 import { handleGeneralClosure } from './routes/closure';
+import { handlePrintDiscountCodes } from './routes/vouchers';
 import { resolveEffectiveIp, resolveIpFromMac } from './utils/arp';
 import { patchPrinterIp, patchPrinterStatus } from './utils/api';
 import { fetchAndCacheCashRegisters } from './utils/cashRegistersCache';
+import { fetchAndCacheSettings, applySettings } from './utils/settingsCache';
 
 const log = createLogger('app');
 const sseLog = createLogger('sse');
 const printersLog = createLogger('printers');
-const configLog = createLogger('config');
 
 if (!process.env.API_KEY) {
   // console on purpose: the logger's streams start flowing on the next tick,
@@ -59,6 +58,8 @@ function summarizeSSEEvent(payload: any): Record<string, unknown> {
     cashRegisterId: order?.cashRegisterId ?? payload?.cashRegister,
     printerId: payload?.printerId,
     printers: payload?.printers,
+    campaignId: payload?.campaign?.id,
+    codeCount: Array.isArray(payload?.campaign?.codes) ? payload.campaign.codes.length : undefined,
     itemCount: Array.isArray(order?.orderItems) ? order.orderItems.length : undefined,
   };
 }
@@ -110,6 +111,15 @@ async function dispatchSSEEvent(eventType: string, eventData: string): Promise<v
       } else {
         sseLog.error('General closure failed', { eventType, cashRegisterId: payload.cashRegister, error: result.error });
       }
+    } else if (eventType === 'print-discount-codes') {
+      const result = await handlePrintDiscountCodes(payload, printers);
+      if (result.ok) {
+        sseLog.info('Discount vouchers printed', { eventType, campaignId: payload.campaign?.id, printerId: payload.printerId, printed: result.printed, skippedRedeemed: result.skippedRedeemed });
+      } else {
+        sseLog.error('Discount vouchers print failed', { eventType, campaignId: payload.campaign?.id, printerId: payload.printerId, error: result.error });
+      }
+    } else if (eventType === 'settings-update') {
+      applySettings(payload);
     } else if (eventType === 'open-drawer') {
       const result = await handleOpenDrawer(payload, printers);
       if (result.ok) {
@@ -186,6 +196,8 @@ async function startSSE(): Promise<void> {
       } else {
         sseLog.info('Connected');
         attempt = 0; // reset backoff counter on successful connection
+        // A settings-update may have been missed while disconnected
+        fetchAndCacheSettings().catch(() => {});
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -295,6 +307,10 @@ async function initialize(): Promise<void> {
   // every 5 minutes, so orders don't need a lookup each.
   await fetchAndCacheCashRegisters();
   setInterval(fetchAndCacheCashRegisters, 5 * 60 * 1000);
+
+  // Settings (receipt logo, ...) are loaded once here and then kept up to
+  // date by the `settings-update` SSE event; also re-fetched on SSE reconnect.
+  await fetchAndCacheSettings();
 
   // Refresh printers every 2 minutes (120000 ms).
   // Guard flag prevents concurrent executions if a cycle takes longer than the interval.
@@ -429,41 +445,10 @@ async function runPrinterStatusCheck(): Promise<void> {
 // Kick off initialization asynchronously. Errors are logged.
 initialize().catch((err) => log.error('Initialization error', { err }));
 
-// Load saved config from config.json to populate env for print handler
-const CONFIG_FILE = path.join(process.cwd(), 'data', 'config.json');
-try {
-  if (fs.existsSync(CONFIG_FILE)) {
-    const savedConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
-    if (savedConfig.singleTicketCategories) {
-      process.env.SINGLE_TICKET_CATEGORIES = savedConfig.singleTicketCategories.join(',');
-      configLog.info('Loaded single ticket categories from config.json', { count: savedConfig.singleTicketCategories.length });
-    }
-    if (savedConfig.stationTicketsEnabled !== undefined) {
-      process.env.STATION_TICKETS_ENABLED = savedConfig.stationTicketsEnabled ? 'true' : 'false';
-      configLog.info('Loaded stationTicketsEnabled from config.json', { stationTicketsEnabled: savedConfig.stationTicketsEnabled });
-    }
-    if (savedConfig.excludedFoodIds) {
-      process.env.EXCLUDED_FOOD_IDS = savedConfig.excludedFoodIds.join(',');
-      configLog.info('Loaded excludedFoodIds from config.json', { count: savedConfig.excludedFoodIds.length });
-    }
-    if (savedConfig.singleTicketNotesEnabled !== undefined) {
-      process.env.SINGLE_TICKET_NOTES_ENABLED = savedConfig.singleTicketNotesEnabled ? 'true' : 'false';
-      configLog.info('Loaded singleTicketNotesEnabled from config.json', { singleTicketNotesEnabled: savedConfig.singleTicketNotesEnabled });
-    }
-  }
-} catch (e) {
-  configLog.error('Failed to load config.json on startup', { err: e });
-}
-
 // Configure Express
 const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(cookieParser());
 
 // Serve static files
-const assetsDir = path.join(process.cwd(), 'assets');
-app.use('/assets', express.static(assetsDir));
 const publicDir = path.join(process.cwd(), 'public');
 app.use('/public', express.static(publicDir));
 
@@ -479,184 +464,23 @@ if (!fs.existsSync(viewsDir)) {
 }
 
 // --- Web Routes ---
+// Read-only page with the live printer status: no login, it only shows the
+// printers list already kept in memory.
 
 /**
- * GET / - Login page
+ * GET / - Printer status page
  */
-app.get('/', (req: Request, res: Response) => {
-  // If already authenticated via cookie, redirect to config
-  const token = req.cookies?.mystampa_session;
-  if (token) {
-    return res.redirect('/config');
-  }
-  res.render('login', { error: null });
+app.get('/', (_req: Request, res: Response) => {
+  res.render('printers');
 });
 
-const ALLOWED_ROLES = ['admin', 'maintainer'];
-
-/**
- * Check that the request has a valid session cookie and an allowed role cookie.
- * Returns true if authorized, false otherwise.
- */
-function isAuthorized(req: Request): boolean {
-  const token = req.cookies?.mystampa_session;
-  const role = req.cookies?.mystampa_role;
-  return !!(token && role && ALLOWED_ROLES.includes(role));
-}
-
-/**
- * POST /login - Handle login form submission
- */
-app.post('/login', async (req: Request, res: Response) => {
-  const { username, password } = req.body;
-
-  if (!username || !password) {
-    return res.render('login', { error: 'Username e Password sono obbligatori' });
-  }
-
-  try {
-    // Use plain axios to avoid the retry interceptor — fail immediately on wrong credentials
-    const resp = await axios.post(`${API_URL}/auth/login`, { username, password }, {
-      timeout: 10000,
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    });
-
-    const setCookieHeader = resp.headers['set-cookie'];
-    let tokenValue: string | undefined;
-    let sessionCookieStr: string | undefined;
-    if (setCookieHeader) {
-      const cookieHeaders = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
-      for (const c of cookieHeaders) {
-        // Match the session cookie name allowing optional spaces around = and before ;
-        const match = c.match(/(?:^|;)\s*mysagra_session\s*=\s*([^;]*)/);
-        if (match) { tokenValue = match[1].trim(); sessionCookieStr = c; break; }
-      }
-    }
-
-    if (!tokenValue) {
-      return res.render('login', { error: 'Login riuscito ma token non trovato nella risposta' });
-    }
-
-    const role: string = resp.data?.role ?? '';
-    if (!ALLOWED_ROLES.includes(role)) {
-      return res.render('login', { error: 'Accesso negato: ruolo non autorizzato' });
-    }
-
-    // Derive cookie lifetime from upstream Max-Age / Expires, fallback 6h
-    const DEFAULT_MAX_AGE = 6 * 60 * 60 * 1000;
-    let maxAge = DEFAULT_MAX_AGE;
-    if (sessionCookieStr) {
-      const maxAgeMatch = sessionCookieStr.match(/(?:^|;)\s*Max-Age\s*=\s*(\d+)/i);
-      const expiresMatch = sessionCookieStr.match(/(?:^|;)\s*Expires\s*=\s*([^;]+)/i);
-      if (maxAgeMatch) {
-        maxAge = parseInt(maxAgeMatch[1], 10) * 1000;
-      } else if (expiresMatch) {
-        const expMs = Date.parse(expiresMatch[1].trim());
-        if (!isNaN(expMs) && expMs > Date.now()) {
-          maxAge = expMs - Date.now();
-        }
-      }
-    }
-
-    const cookieOptions = {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax' as const,
-      maxAge,
-    };
-    res.cookie('mystampa_session', tokenValue, cookieOptions);
-    res.cookie('mystampa_role', role, cookieOptions);
-
-    return res.redirect('/config');
-  } catch (err: any) {
-    const status = err.response?.status;
-    if (status === 401) return res.render('login', { error: 'Credenziali non valide' });
-    return res.render('login', { error: 'Errore durante il login' });
-  }
-});
-
-/**
- * GET /config - Configuration page (requires admin or maintainer role)
- */
-app.get('/config', (req: Request, res: Response) => {
-  if (!req.cookies?.mystampa_session) {
-    return res.redirect('/');
-  }
-  if (!isAuthorized(req)) {
-    return res.status(403).render('login', { error: 'Accesso negato: ruolo non autorizzato' });
-  }
-  res.render('config');
-});
-
-// --- API Routes for config page ---
-
-/**
- * Read the config file asynchronously. Returns default empty config if file doesn't exist.
- */
-interface AppConfig {
-  singleTicketCategories: string[];
-  stationTicketsEnabled: boolean;
-  excludedFoodIds: string[];
-  singleTicketNotesEnabled: boolean;
-}
-
-async function readConfig(): Promise<AppConfig> {
-  try {
-    await fs.promises.access(CONFIG_FILE);
-    const raw = await fs.promises.readFile(CONFIG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return {
-      singleTicketCategories: parsed.singleTicketCategories ?? [],
-      stationTicketsEnabled: parsed.stationTicketsEnabled ?? false,
-      excludedFoodIds: parsed.excludedFoodIds ?? [],
-      singleTicketNotesEnabled: parsed.singleTicketNotesEnabled ?? false,
-    };
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-      configLog.error('Failed to read config file', { err: e });
-    }
-  }
-  return { singleTicketCategories: [], stationTicketsEnabled: false, excludedFoodIds: [], singleTicketNotesEnabled: false };
-}
-
-async function writeConfig(config: AppConfig): Promise<void> {
-  await fs.promises.mkdir(path.dirname(CONFIG_FILE), { recursive: true });
-  await fs.promises.writeFile(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
-  process.env.SINGLE_TICKET_CATEGORIES = config.singleTicketCategories.join(',');
-  process.env.STATION_TICKETS_ENABLED = config.stationTicketsEnabled ? 'true' : 'false';
-  process.env.EXCLUDED_FOOD_IDS = config.excludedFoodIds.join(',');
-  process.env.SINGLE_TICKET_NOTES_ENABLED = config.singleTicketNotesEnabled ? 'true' : 'false';
-}
-
-/**
- * GET /api/categories - Fetch categories from external API.
- * Supports ?include=foods to get categories with their foods embedded.
- */
-app.get('/api/categories', async (req: Request, res: Response) => {
-  const token = req.cookies?.mystampa_session;
-  if (!token) return res.status(401).json({ error: 'Not authenticated' });
-  if (!isAuthorized(req)) return res.status(403).json({ error: 'Forbidden' });
-  try {
-    const params: Record<string, string> = {};
-    if (req.query.include) params.include = String(req.query.include);
-    const resp = await axios.get(`${API_URL}/v1/categories`, {
-      timeout: 10000,
-      params,
-      headers: { Accept: 'application/json', Cookie: `mysagra_session=${token}` },
-    });
-    return res.json(resp.data);
-  } catch (err: any) {
-    log.error('Failed to fetch categories', { err });
-    return res.status(502).json({ error: 'Failed to fetch categories' });
-  }
-});
+// Old address of the page (it used to be behind a login)
+app.get('/config', (_req: Request, res: Response) => res.redirect(301, '/'));
 
 /**
  * GET /api/printers - Return in-memory printers list with live status
  */
-app.get('/api/printers', (req: Request, res: Response) => {
-  if (!req.cookies?.mystampa_session) return res.status(401).json({ error: 'Not authenticated' });
-  if (!isAuthorized(req)) return res.status(403).json({ error: 'Forbidden' });
+app.get('/api/printers', (_req: Request, res: Response) => {
   return res.json(printers.map((p) => ({
     id: p.id,
     name: p.name,
@@ -666,50 +490,6 @@ app.get('/api/printers', (req: Request, res: Response) => {
     description: p.description,
     status: p.status,
   })));
-});
-
-/**
- * GET /api/config - Get current config
- */
-app.get('/api/config', async (req: Request, res: Response) => {
-  if (!req.cookies?.mystampa_session) return res.status(401).json({ error: 'Not authenticated' });
-  if (!isAuthorized(req)) return res.status(403).json({ error: 'Forbidden' });
-  return res.json(await readConfig());
-});
-
-/**
- * POST /api/config - Save config
- */
-app.post('/api/config', async (req: Request, res: Response) => {
-  if (!req.cookies?.mystampa_session) return res.status(401).json({ error: 'Not authenticated' });
-  if (!isAuthorized(req)) return res.status(403).json({ error: 'Forbidden' });
-  const { singleTicketCategories, stationTicketsEnabled, excludedFoodIds, singleTicketNotesEnabled } = req.body;
-  if (!Array.isArray(singleTicketCategories)) {
-    return res.status(400).json({ error: 'singleTicketCategories must be an array' });
-  }
-  const current = await readConfig();
-  const config: AppConfig = {
-    singleTicketCategories,
-    stationTicketsEnabled: stationTicketsEnabled !== undefined ? Boolean(stationTicketsEnabled) : current.stationTicketsEnabled,
-    excludedFoodIds: Array.isArray(excludedFoodIds) ? excludedFoodIds : current.excludedFoodIds,
-    singleTicketNotesEnabled: singleTicketNotesEnabled !== undefined ? Boolean(singleTicketNotesEnabled) : current.singleTicketNotesEnabled,
-  };
-  try {
-    await writeConfig(config);
-  } catch (e) {
-    configLog.error('Failed to write config', { err: e });
-    return res.status(500).json({ error: 'Failed to save config' });
-  }
-  return res.json({ ok: true, config });
-});
-
-/**
- * POST /logout - Clear session and redirect to login
- */
-app.post('/logout', (_req: Request, res: Response) => {
-  res.clearCookie('mystampa_session');
-  res.clearCookie('mystampa_role');
-  res.redirect('/');
 });
 
 // Start listening
