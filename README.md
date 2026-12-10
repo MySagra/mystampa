@@ -32,10 +32,14 @@ A small read-only web page shows the live printer status (no login). All print s
 ## Features
 
 ### Automated Print Service
-- **SSE-based order reception** — connects to the backend and listens for `confirmed-order` and `reprint-order` events (plus `settings-update` for live settings changes)
+- **SSE-based event reception** — connects to the backend and listens for `confirmed-order`, `reprint-order`, `order-cancelled`, `general-closure`, `print-discount-codes`, `open-drawer` and `settings-update` events
 - **Kitchen receipts** — routes order items to the correct kitchen printer based on food configuration
 - **Cash receipts** — prints fiscal receipts with itemized totals, discounts, surcharges and payment method
 - **Single tickets** — prints an individual cut ticket for each food marked as separate ticket on the backend
+- **Cancellation receipts** — prints a cancellation slip when an order is cancelled
+- **Closure reports** — prints the general closure report of a cash register
+- **Discount vouchers** — prints one cut voucher per discount code of a campaign
+- **Cash drawer** — opens the drawer of the cash register printer for cash payments or on demand
 - **Logo support** — prints the sagra logo configured on the backend and the MySagra footer on cash receipts (ESC/POS raster graphics)
 - **Print queue** — failed jobs are queued and retried automatically every 60 seconds
 
@@ -43,6 +47,7 @@ A small read-only web page shows the live printer status (no login). All print s
 - **TCP probing** — probes each printer via socket every 2 minutes using ESC/POS `DLE EOT 4`
 - **Paper status detection** — distinguishes between ONLINE, OFFLINE and paper-out (ERROR)
 - **Backend sync** — PATCHes the printer status on the backend only when it changes
+- **MAC fallback** — if a printer is unreachable at its IP, its MAC address is looked up in the ARP table and the new IP is PATCHed to the backend (Linux/Docker only)
 
 ### Web UI
 - **Printer overview** — live list of all printers with their current status
@@ -66,8 +71,9 @@ MySagra Backend
 1. On startup MyStampa fetches the printer list and the settings (`/v1/settings`) from the backend using the API key.
 2. It connects to the SSE endpoint at `API_URL/events/printer` and keeps the connection alive.
 3. When a `confirmed-order` or `reprint-order` event arrives, it fetches food and cash register details from the backend, builds the receipts and sends them to the appropriate printers over TCP.
-4. When a `settings-update` event arrives, it replaces the cached settings (e.g. a new receipt logo).
-5. Every 2 minutes it probes all printers and PATCHes any status changes to the backend.
+4. Other events: `order-cancelled` prints a cancellation slip, `general-closure` prints the closure report on the cash register printer, `print-discount-codes` prints discount vouchers, `open-drawer` opens a cash drawer. A cash `confirmed-order` also opens the drawer of its cash register.
+5. When a `settings-update` event arrives, it replaces the cached settings (e.g. a new receipt logo).
+6. Every 2 minutes it probes all printers and PATCHes any status changes to the backend.
 
 **Authentication:** MyStampa calls the backend only with the `X-API-KEY` header. The printer status page has no login: it is read-only and shows only names, addresses and status of the printers, so keep port 3032 reachable from the local network only.
 
@@ -178,6 +184,10 @@ Whether a pickup ticket (`RITIRA A: …`) is printed for each station along with
 
 A food is printed on its own cut ticket (after the cash receipt) when it has `separateTicket: true` on the backend. The flag is set per food in the admin panel; the category checkbox there just sets it on all the foods of that category. MyStampa reads it from each order item (`orderItems[].food.separateTicket`), so changes apply from the next order. One ticket is printed per order line (e.g. `3x BIRRA`), always with the line notes. The old category and food selection in the MyStampa web UI has been removed.
 
+### Discount vouchers
+
+When a discount campaign is printed from the admin panel, the backend sends a `print-discount-codes` event with the campaign and the target printer. MyStampa prints one compact voucher per code, separated by a partial cut: sagra name, `BUONO SCONTO` with the discount value (amount in the configured currency or percentage), campaign name, the code, the validity period and `mysagra.com`. Codes already redeemed are skipped. Vouchers are sent in jobs of 10, so if the printer fails midway only the remaining jobs go to the print queue.
+
 ---
 
 ## Configuration
@@ -219,9 +229,15 @@ mystampa/
 │   ├── index.ts              # Entry point — Express server, SSE client, printer polling
 │   ├── models.ts             # Domain models and API interfaces
 │   ├── routes/
-│   │   └── print.ts          # Print order handler (kitchen + cash receipts)
+│   │   ├── print.ts          # Orders (kitchen + cash receipts), cancellations, cash drawer
+│   │   ├── closure.ts        # General closure report
+│   │   └── vouchers.ts       # Discount voucher printing
 │   ├── utils/
 │   │   ├── axiosInstance.ts  # Axios with retry interceptor
+│   │   ├── api.ts            # Printer status / IP PATCH calls
+│   │   ├── arp.ts            # MAC → IP lookup via the ARP table
+│   │   ├── cashRegistersCache.ts # Cash registers and their default printer
+│   │   ├── stationsCache.ts  # Stations and their categories (pickup tickets)
 │   │   ├── printer.ts        # ESC/POS receipt builder and TCP send
 │   │   ├── printQueue.ts     # Failed-job queue with periodic retry
 │   │   ├── image.ts          # Logo rasterization for ESC/POS
@@ -257,7 +273,7 @@ This project is licensed under the **GNU Affero General Public License v3.0 (AGP
 - You must license derivative works under AGPL-3.0
 - Network use counts as distribution (must provide source)
 
-See the [LICENSE](LICENSE) file for full details.
+See the [LICENSE](LICENSE.md) file for full details.
 
 ---
 
